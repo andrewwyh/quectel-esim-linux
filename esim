@@ -1,0 +1,769 @@
+#!/usr/bin/python3 -I
+"""Ubuntu eSIM profile manager for the ThinkPad WWAN port."""
+import argparse, getpass, json, os, re, subprocess, sys, warnings
+
+class Bridge:
+    channel = None
+    order = 'little'
+
+    def close(self):
+        if self.channel:
+            ch, self.channel = self.channel, None
+            mbim(f'--ms-set-uicc-close-channel=channel={ch},channel-group=1')
+
+    def field(self, text, name):
+        match = re.search(r'(?im)^\s*'+name+r':[ \t]*(.*)$', text)
+        if not match:
+            raise RuntimeError('Missing MBIM '+name)
+        return match[1].strip()
+
+    def answer(self, line):
+        if line in ('AT+CCHO=?','AT+CCHC=?','AT+CGLA=?'):
+            return ''
+        if re.fullmatch(r'AT\+CCHC=\d+',line):
+            if line == 'AT+CCHC=1':
+                self.close()
+            return ''
+        match = re.fullmatch(r'AT\+CCHO="([A-Fa-f0-9]+)"',line)
+        if match and not self.channel:
+            # Request FCP, no response data, then FCI. Only a failed SELECT
+            # guarantees the modem closed the attempted channel.
+            for p2 in (4, 12, 0):
+                try:
+                    result = mbim('--ms-set-uicc-open-channel=application-id='+match[1]+
+                                  f',selectp2arg={p2},channel-group=1')
+                except RuntimeError as exc:
+                    if 'SelectFailed' not in str(exc):
+                        raise
+                    print(f'SELECT P2=0x{p2:02X}: SelectFailed', file=sys.stderr)
+                    continue
+                print(f'SELECT P2=0x{p2:02X}: opened', file=sys.stderr)
+                break
+            else:
+                state = mbim('--ms-query-slot-info-status=1')
+                raise RuntimeError('All SELECT requests failed. '+state.strip())
+            ch = int(self.field(result,'channel'))
+            if not 1 <= ch <= 19:
+                raise RuntimeError('Invalid logical channel')
+            self.channel = ch
+            status = int(self.field(result,'status'))
+            self.order = 'big' if status == 0x9000 else 'little'
+            print(f'MBIM channel {ch}, SELECT status {status:04X} (raw)',flush=True)
+            return '+CCHO: 1'
+        match = re.fullmatch(r'AT\+CGLA=1,(\d+),"([a-fA-F0-9]+)"',line)
+        if match and self.channel and int(match[1]) == len(match[2]):
+            # lpac sees virtual channel 1. MBIM assigns the real channel bits.
+            cmd = bytearray.fromhex(match[2])
+            # GET RESPONSE uses the interindustry class, even after STORE DATA.
+            if cmd[1] == 0xc0:
+                cmd[0] = 0
+            ch = self.channel
+            cmd[0] = (cmd[0] & 0xfc) | (ch if ch <= 3 else 0x40 + ch - 4)
+            kind = 'extended' if cmd[0] & 128 else 'inter-industry'
+            result = mbim(f'--ms-set-uicc-apdu=channel={self.channel},secure-message=none,'
+                          f'classbyte-type={kind},command={cmd.hex()}')
+            raw = int(self.field(result,'status'))
+            # Some devices leave SELECT status zero. Learn the order from
+            # the first unambiguous APDU status in that case.
+            if raw in (0x9000,0x0090):
+                self.order = 'big' if raw == 0x9000 else 'little'
+            elif raw >> 8 in range(0x61,0x70) and raw & 255 not in range(0x61,0x70):
+                self.order = 'big'
+            status = raw.to_bytes(2,self.order).hex()
+            data = self.field(result,'response').replace(':','')
+            if data in ('(null)','n/a','none'):
+                data = ''
+            if getattr(self,'trace',False):
+                print(f'CLA={cmd[0]:02X} INS={cmd[1]:02X} SW={status.upper()} bytes={len(bytes.fromhex(data))}',flush=True)
+            reply = bytes.fromhex(data+status).hex().upper()
+            return f'+CGLA: {len(reply)},"{reply}"'
+        raise RuntimeError('Unexpected lpac command')
+
+class QmiBridge(Bridge):
+    cid = None
+    def slots(self):
+        raw = self.query('--uim-get-slot-status', release=True)
+        blocks = re.split(r'(?im)^\s*Physical slot (\d+):', raw)
+        candidates = []
+        for physical,block in zip(blocks[1::2],blocks[2::2]):
+            def field(label,pattern):
+                match = re.search(r'(?im)^\s*'+label+r':\s*('+pattern+r')\s*$',block)
+                return match[1].lower() if match else '?'
+            logical = field('Logical slot','[1-5]')
+            status = field('Slot status','active|inactive')
+            euicc = field('Is eUICC','yes|no|true|false|1|0')
+            print(f'QMI physical {physical}, logical {logical}, {status}, eUICC {euicc}',file=sys.stderr)
+            if status=='active' and euicc in ('yes','true','1') and logical!='?':
+                candidates.append((logical,physical))
+        if len(candidates)!=1:
+            raise RuntimeError('Cannot identify one active eUICC in QMI. No channel requested.')
+        return candidates[0]
+
+
+
+    def query(self, option, release=False):
+        cmd = ['/usr/bin/qmicli','-p','--device-open-mbim','-d','/dev/wwan0mbim0']
+        if self.cid:
+            cmd.append('--client-cid='+self.cid)
+        if not release:
+            cmd.append('--client-no-release-cid')
+        try:
+            result = subprocess.run(cmd+[option],capture_output=True,text=True,
+                                    timeout=35,env={'LC_ALL':'C','PATH':'/usr/bin:/bin'})
+        except subprocess.TimeoutExpired:
+            raise RuntimeError('QMI request timed out. Check slot status before retrying.')
+        if result.returncode:
+            reason = re.search(r"QMI protocol error \(\d+\): '[\w-]+'",result.stderr)
+            raise RuntimeError(option.split('=')[0]+' failed. '+
+                               (reason[0] if reason else 'No QMI error code returned.'))
+        return result.stdout
+
+    def close(self):
+        if self.cid:
+            try:
+                option = f'--uim-close-logical-channel={self.slot},{self.channel}' if self.channel else '--uim-noop'
+                self.query(option,release=True)
+            finally:
+                self.cid = self.channel = None
+
+    def answer(self,line):
+        match = re.fullmatch(r'AT\+CCHO="([A-Fa-f0-9]+)"',line)
+        if match and not self.channel:
+            logical,physical = self.slots()
+            client = re.search(r"CID:\s*'(\d+)'",self.query('--uim-noop'))
+            if not client:
+                raise RuntimeError('No QMI client ID returned.')
+            self.cid = client[1]
+            self.slot = logical
+            output = self.query(f'--uim-open-logical-channel={self.slot},'+match[1])
+            parsed = re.search(r'Open Logical Channel operation successfully completed:\s*(\d+)',output)
+            if not parsed or not 1 <= int(parsed[1]) <= 19:
+                raise RuntimeError('Could not identify QMI channel.')
+            self.channel = int(parsed[1])
+            print('QMI eSIM channel opened.',file=sys.stderr)
+            return '+CCHO: 1'
+        match = re.fullmatch(r'AT\+CGLA=1,(\d+),"([a-fA-F0-9]+)"',line)
+        if match and self.channel:
+            cmd = bytearray.fromhex(match[2])
+            ch = self.channel
+            cmd[0] = (cmd[0] & 0xfc) | (ch if ch <= 3 else 0x40 + ch - 4)
+            output = self.query(f'--uim-send-apdu={self.slot},{ch},'+cmd.hex())
+            body = output.partition('Send APDU operation successfully completed:')[2]
+            body = body.split('Client ID not released')[0]
+            data = re.search(r'(?im)^\s*((?:[a-f0-9]{2}[: ]?){2,})\s*$',body)
+            if not data:
+                raise RuntimeError('Unable to parse QMI APDU response.')
+            reply = bytes.fromhex(data[1].replace(':','')).hex().upper()
+            return f'+CGLA: {len(reply)},"{reply}"'
+        return super().answer(line)
+
+def vendor_at(cmd):
+    label = cmd.split('=')[0]
+    try:
+        out = mbim('--quectel-set-command=at,'+cmd)
+    except RuntimeError:
+        raise RuntimeError(label+' transport failed') from None
+    err = re.search(r'\+CME ERROR:\s*(\d{1,4})\b',out)
+    if err:
+        raise RuntimeError(label+' CME error '+err[1])
+    if 'ERROR' in out:
+        raise RuntimeError(label+' returned ERROR')
+    return out
+
+def vendor_status():
+    for name in ('lpa_enable','eid'):
+        try:
+            out = vendor_at(f'AT+QESIM="{name}"')
+            if name == 'eid':
+                value = 'readable (redacted)' if re.search(r'\b89\d{30}\b',out) else 'unavailable'
+            else:
+                flag = re.search(r'"lpa_enable"\s*,\s*([01])\b',out)
+                value = ('enabled' if flag[1]=='1' else 'disabled') if flag else 'unknown'
+        except RuntimeError as exc:
+            value = str(exc)
+        print('Quectel '+name+':',value,flush=True)
+
+class VendorBridge(Bridge):
+    def close(self):
+        if self.channel:
+            ch,self.channel = self.channel,None
+            vendor_at(f'AT+CCHC={ch}')
+
+    def answer(self,line):
+        if line in ('AT+CCHO=?','AT+CCHC=?','AT+CGLA=?') or re.fullmatch(r'AT\+CCHC=\d+',line):
+            return super().answer(line)
+        if not self.channel and re.fullmatch(r'AT\+CCHO="[0-9a-fA-F]+"',line):
+            match = re.search(r'\+CCHO:\s*(\d+)',vendor_at(line))
+            if not match or not 1 <= int(match[1]) <= 19:
+                raise RuntimeError('AT+CCHO did not return a logical channel')
+            self.channel = int(match[1])
+            print('Quectel eSIM channel opened.',flush=True)
+            return '+CCHO: 1'
+        match = re.fullmatch(r'AT\+CGLA=1,(\d+),"([a-fA-F0-9]+)"',line)
+        if self.channel and match and len(match[2]) == int(match[1]):
+            cmd = bytearray.fromhex(match[2])
+            ch = self.channel
+            cmd[0] = (cmd[0] & 0xfc) | (ch if ch <= 3 else 0x40 + ch - 4)
+            out = vendor_at(f'AT+CGLA={ch},{match[1]},"{cmd.hex().upper()}"')
+            m = re.search(r'\+CGLA:\s*(\d+)\s*,\s*"([0-9a-fA-F]+)"',out)
+            if not m or len(m[2]) != int(m[1]):
+                raise RuntimeError('Invalid AT+CGLA response')
+            return f'+CGLA: {m[1]},"{m[2]}"'
+        raise RuntimeError('Unexpected lpac command')
+
+def native_profiles():
+    import csv
+    raw = vendor_at('AT+QESIM="profile_brief"')
+    match = re.search(r'"profile_brief"\s*,\s*(\d+)\b',raw)
+    if not match or int(match[1]) > 8:
+        raise RuntimeError('Unexpected Quectel profile count')
+    rows = []
+    for idx in range(1,int(match[1])+1):
+        detail = vendor_at(f'AT+QESIM="profile_detail",{idx}')
+        line = re.search(r'"profile_detail"\s*,([^\r\n]+)',detail)
+        if not line:
+            raise RuntimeError('Missing profile detail')
+        fields = next(csv.reader([line[1]],skipinitialspace=True))
+        if len(fields)<5 or not re.fullmatch('[0-9]{18,22}[Ff]?',fields[0]) or fields[1] not in ('0','1'):
+            raise RuntimeError('Unexpected profile detail')
+        rows.append(dict(iccid=fields[0].rstrip('Ff'),profileState=['disabled','enabled'][int(fields[1])],
+                         profileNickname=fields[2],serviceProviderName=fields[3],profileName=fields[4]))
+    return rows
+
+class CsimBridge(Bridge):
+    def exchange(self,cmd):
+        out = vendor_at(f'AT+CSIM={len(cmd)},"{cmd}"')
+        m = re.search(r'\+CSIM:\s*(\d+)\s*,\s*"?([0-9A-Fa-f]+)',out)
+        if not m or int(m[1])!=len(m[2]) or len(m[2])<4 or len(m[2])%2:
+            raise RuntimeError('Malformed AT+CSIM reply')
+        return m[2].upper()
+
+    def close(self):
+        if self.channel:
+            ch,self.channel = self.channel,None
+            if self.exchange(f'007080{ch:02X}00')[-4:]!='9000':
+                raise RuntimeError('Could not verify logical channel closure')
+
+    def cla(self,base):
+        ch = self.channel
+        return (base & 0xfc) | (ch if ch <= 3 else 0x40 + ch - 4)
+
+    def answer(self,line):
+        if line in ('AT+CCHO=?','AT+CCHC=?','AT+CGLA=?') or re.fullmatch(r'AT\+CCHC=\d+',line):
+            return super().answer(line)
+        m = re.fullmatch(r'AT\+CCHO="([0-9A-Fa-f]{32})"',line)
+        if m and not self.channel:
+            opened = self.exchange('0070000001')
+            if len(opened)!=6 or not opened.endswith('9000') or not 1<=int(opened[:2],16)<=19:
+                raise RuntimeError('MANAGE CHANNEL status '+opened[-4:])
+            self.channel = int(opened[:2],16)
+            result = self.exchange(f'{self.cla(0):02X}A4040C10'+m[1])
+            print('Card SELECT status:',result[-4:],flush=True)
+            if not result.endswith('9000'):
+                raise RuntimeError('Card did not select the eSIM manager')
+            return '+CCHO: 1'
+        m = re.fullmatch(r'AT\+CGLA=1,(\d+),"([a-fA-F0-9]+)"',line)
+        if m and self.channel and len(m[2])==int(m[1]):
+            reply = self.exchange(f'{self.cla(int(m[2][:2],16)):02X}'+m[2][2:])
+            return f'+CGLA: {len(reply)},"{reply}"'
+        raise RuntimeError('Unexpected lpac command')
+
+def bridged(args):
+    import pty, tty, select, time, tempfile
+    if current_slot() != '1':
+        raise RuntimeError('Select slot 1 first with sudo ./esim slot1.')
+    bridge = {'csim':CsimBridge,'qmi':QmiBridge,'quectel':VendorBridge,'mbim':Bridge}[env['LPAC_APDU']]()
+    bridge.trace = args[0]=='list'
+    master, slave = pty.openpty()
+    child = None
+    try:
+        tty.setraw(slave)
+        settings = dict(env, LPAC_APDU='at', LPAC_APDU_AT_DEVICE=os.ttyname(slave))
+        with tempfile.TemporaryFile() as output:
+            child = subprocess.Popen(['/usr/bin/lpac','profile',*args],env=settings,
+                stdin=subprocess.DEVNULL,stdout=output,stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + (600 if args[0]=='download' else 90)
+            buf = b''
+            while child.poll() is None:
+                if time.monotonic() > deadline:
+                    raise RuntimeError('lpac timeout. Check profiles before retrying.')
+                if not select.select([master],[],[],0.1)[0]:
+                    continue
+                buf += os.read(master,4096)
+                while b'\n' in buf:
+                    line,buf = buf.split(b'\n',1)
+                    answer = bridge.answer(line.strip().decode('ascii'))
+                    os.write(master, ('\r\n'+answer+'\r\nOK\r\n').encode())
+            output.seek(0)
+            return subprocess.CompletedProcess([],child.returncode,output.read(),b'')
+    finally:
+        if child and child.poll() is None:
+            child.kill()
+            child.wait()
+        os.close(master)
+        os.close(slave)
+        bridge.close()
+
+def run(*args):
+    if env['LPAC_APDU'] in ('mbim','qmi','quectel','csim'):
+        try:
+            return parse_result(bridged(args),args)
+        except (RuntimeError,ValueError,OSError) as exc:
+            sys.exit(env['LPAC_APDU'].upper()+' bridge failed. '+(str(exc) if isinstance(exc,RuntimeError) else 'Unexpected device response.'))
+
+    try:
+        proc = subprocess.run(['/usr/bin/lpac','profile',*args], env=env,
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=300 if args[0]=='download' else 45)
+    except subprocess.TimeoutExpired:
+        sys.exit('Modem timed out. Check the profile list before retrying.')
+    return parse_result(proc,args)
+
+def parse_result(proc,args):
+    result = {}
+    for line in proc.stdout.splitlines():
+        try:
+            obj = json.loads(line)
+            if obj['type']=='lpa':
+                result = obj['payload']
+        except (ValueError, KeyError, TypeError):
+            continue
+    if proc.returncode or result.get('code') != 0:
+        msg = str(result.get('message',''))
+        if not re.fullmatch('[a-zA-Z0-9_]+',msg):
+            msg = 'driver or modem error'
+        if b'No APDU driver' in proc.stderr:
+            msg = 'lpac lacks the selected driver'
+        if b'missing AT+' in proc.stderr:
+            msg = 'firmware lacks required AT commands'
+        if msg == 'euicc_init':
+            sys.exit('Cannot initialize eSIM. Run ./esim diagnose to inspect SIM slots and MBIM support.')
+        sys.exit(f'{args[0]} failed ({msg}). Check modem access and the selected SIM slot. '
+                 'After a failed change, list profiles before retrying.')
+    return result.get('data')
+
+def profiles():
+    rows = run('list')
+    if not isinstance(rows,list):
+        sys.exit('Unexpected profile list response.')
+    return show_profiles(rows)
+
+def show_profiles(rows):
+    print(f'eSIM accessible. {len(rows)} profile(s).')
+    for i,row in enumerate(rows,1):
+        name = row.get('profileNickname') or row.get('profileName') or row.get('serviceProviderName')
+        print(i, ascii(name), row.get('profileState'), '…'+row['iccid'][-4:])
+    return rows
+
+def secret(prompt):
+    with warnings.catch_warnings():
+        warnings.simplefilter('error',getpass.GetPassWarning)
+        return getpass.getpass(prompt).strip()
+
+def diagnose():
+    import grp, stat
+    device = '/dev/wwan0mbim0'
+    for path in ('/dev/wwan0at0', device):
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            print(path, 'unavailable')
+            continue
+        try:
+            group = grp.getgrgid(info.st_gid).gr_name
+        except KeyError:
+            group = str(info.st_gid)
+        print(path, stat.filemode(info.st_mode), 'group', group,
+              'read/write', os.access(path, os.R_OK | os.W_OK))
+    if not os.path.exists(device):
+        sys.exit('Cannot query MBIM without the device.')
+    for query in ('--ms-query-device-slot-mappings',
+                  '--ms-query-slot-info-status=0', '--ms-query-slot-info-status=1',
+                  '--query-device-services'):
+        print(query, flush=True)
+        try:
+            reply = subprocess.run(['/usr/bin/mbimcli','-p','-d',device,query],
+                capture_output=True, text=True, timeout=25)
+        except subprocess.TimeoutExpired:
+            print('Timed out')
+            continue
+        except FileNotFoundError:
+            sys.exit('mbimcli missing. Install libmbim-utils.')
+        if reply.returncode:
+            print(reply.stderr.strip() or 'Query failed')
+        elif query == '--query-device-services':
+            print('UICC low-level access advertised:',
+                  bool(re.search('uicc[-_ ]low[-_ ]level', reply.stdout, re.I)))
+        else:
+            print(reply.stdout.strip())
+
+def mbim(option):
+    try:
+        reply = subprocess.run(['/usr/bin/mbimcli', '-p', '-d', '/dev/wwan0mbim0', option],
+                               capture_output=True, text=True, timeout=30,
+                               env={'LC_ALL':'C','PATH':'/usr/bin:/bin'})
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(str(exc)) from exc
+    if reply.returncode:
+        if option.startswith('--ms-set-uicc-apdu'):
+            raise RuntimeError('UICC APDU transfer failed. Check the profile list before retrying.')
+        raise RuntimeError(reply.stderr.strip() or 'MBIM request failed')
+    return reply.stdout
+
+def current_slot():
+    output = mbim('--ms-query-device-slot-mappings')
+    mappings = re.findall(r"Executor '(\d+)':\s*slot '(\d+)'", output)
+    if len(mappings) != 1 or mappings[0] not in [('0','0'), ('0','1')]:
+        raise RuntimeError('Unexpected slot mapping. Run diagnose.')
+    return mappings[0][1]
+
+def switch_slot(target):
+    try:
+        old = current_slot()
+        if old == target:
+            print('Already mapped to slot', target)
+            return
+        if target == '1':
+            status = mbim('--ms-query-slot-info-status=1')
+            if not re.search(r"Slot '1':\s*'state-active-esim(?:-no-profiles)?'", status):
+                sys.exit('Cannot confirm eSIM in slot 1. Run diagnose.')
+    except RuntimeError as exc:
+        sys.exit(str(exc))
+    print(f'Switching from slot {old} to {target} may disconnect mobile data. Use Wi-Fi.')
+    print('To return later, run sudo ./esim slot'+old)
+    if input('Type SWITCH to proceed: ') != 'SWITCH':
+        return
+    map_and_verify(target)
+
+def map_and_verify(target):
+    import time
+    try:
+        mbim('--ms-set-device-slot-mappings='+target)
+    except RuntimeError as exc:
+        print('Switch request reported an error:', exc)
+    for _ in range(6):
+        time.sleep(2)
+        try:
+            if current_slot() == target:
+                print('Verified mapping to slot', target)
+                return
+        except RuntimeError:
+            continue
+    sys.exit('Switch unverified. Wait for the modem to reconnect and run sudo ./esim diagnose.')
+
+def lpa_flag():
+    raw = vendor_at('AT+QESIM="lpa_enable"')
+    flag = re.search(r'"lpa_enable"\s*,\s*([01])\b',raw)
+    if not flag:
+        raise RuntimeError('Unknown built-in manager state')
+    return flag[1]
+
+def set_lpa(value):
+    vendor_at('AT+QESIM="lpa_enable",'+value)
+    if lpa_flag() != value:
+        raise RuntimeError('Could not verify built-in manager setting')
+    print('Verified Quectel lpa_enable =',value,flush=True)
+
+def manager_probe():
+    try:
+        raw = vendor_at('AT+QESIM="profile_brief"')
+        count = re.search(r'"profile_brief"\s*,\s*(\d{1,4})\b',raw)
+        print('Built-in profile count:',count[1] if count else 'unknown',flush=True)
+    except RuntimeError as exc:
+        print('Built-in count unavailable:',exc,flush=True)
+    if lpa_flag() != '1':
+        raise RuntimeError('Manager is already disabled. No setting changed.')
+    print('Optional test: disable the built-in manager, list via lpac, then re-enable it.')
+    print('This setting persists if interrupted. Recovery: sudo ./esim restore-lpa')
+    if input('Type TEST to proceed or press Enter to skip: ') != 'TEST':
+        return
+    try:
+        set_lpa('0')
+        for backend in ('quectel','mbim','qmi'):
+            env['LPAC_APDU'] = backend
+            try:
+                rows = run('list')
+            except SystemExit as exc:
+                print(str(exc),flush=True)
+                continue
+            if isinstance(rows,list):
+                print(backend,'external profile count:',len(rows),flush=True)
+                return
+        print('No external backend could list profiles.')
+    finally:
+        try:
+            set_lpa('1')
+        except RuntimeError:
+            raise RuntimeError('Manager restoration unverified. Run sudo ./esim restore-lpa') from None
+
+def passthrough_state():
+    text = mbim('--ms-query-uicc-reset')
+    m = re.search(r'pass through action:\s*(enabled|disabled)\b', text, re.I)
+    if not m:
+        raise RuntimeError('Cannot verify UICC pass-through status')
+    return m[1].lower()
+
+def reset_mode(action):
+    import time
+    mbim('--ms-set-uicc-reset='+action)
+    for _ in range(5):
+        time.sleep(1)
+        try:
+            if passthrough_state()==action+'d':
+                print('Verified UICC pass-through '+action+'d',flush=True)
+                return
+        except RuntimeError:
+            continue
+    raise RuntimeError('UICC pass-through change unverified')
+
+def restore_modem():
+    if passthrough_state()=='enabled':
+        reset_mode('disable')
+    else:
+        print('UICC pass-through already disabled')
+
+def exclusive_test(action=None):
+    import time
+    time.sleep(4)
+    if current_slot()!='1':
+        raise RuntimeError('Slot 1 did not stay selected')
+    # Avoid invoking the modem LPA before opening the first channel.
+    if not action:
+        env['LPAC_APDU']='csim'
+        try:
+            rows = run('list')
+        except SystemExit as exc:
+            print(str(exc),flush=True)
+        else:
+            if isinstance(rows,list):
+                print('Direct CSIM profile count:',len(rows))
+                return
+    if passthrough_state()!='disabled':
+        raise RuntimeError('Pass-through already enabled. No reset requested.')
+    print('Reset the eSIM into pass-through mode, run',action or 'list', 'and reset to normal.')
+    print('Recovery if interrupted: sudo ./esim restore-modem')
+    if input('Type RESET to continue or press Enter to skip: ')!='RESET':
+        return
+    try:
+        reset_mode('enable')
+        env['LPAC_APDU']='mbim'
+        if action:
+            return profile_action(action)
+        rows=run('list')
+        if not isinstance(rows,list):
+            raise RuntimeError('Unexpected profile response')
+        print('Exclusive MBIM profile count:',len(rows),flush=True)
+    finally:
+        try:
+            restore_modem()
+        except RuntimeError as exc:
+            raise RuntimeError('Normal mode unverified. Run sudo ./esim restore-modem. '+str(exc)) from None
+
+def probe(vendor=False,manager=False,csim=False,exclusive=False):
+    global env
+    env = {'PATH':'/usr/bin:/bin','LPAC_APDU':'quectel' if vendor else 'qmi'}
+    try:
+        old = current_slot()
+        keep_esim = False
+        print('Starting MBIM slot',old,flush=True)
+        if old == '0':
+            if 'state-active-esim' not in mbim('--ms-query-slot-info-status=1'):
+                sys.exit('Cannot confirm slot 1 is an eSIM.')
+            print('Switching to eSIM slot 1 interrupts mobile data. Slot 0 will be restored by default.')
+            if input('Type SWITCH to proceed: ') != 'SWITCH':
+                return
+        try:
+            if old == '0':
+                map_and_verify('1')
+            if exclusive:
+                enabled = exclusive_test(exclusive if isinstance(exclusive,str) else None)
+                if exclusive=='enable' and enabled and old=='0':
+                    if input('Type USE to stay on eSIM slot 1, or Enter to restore slot 0: ')=='USE':
+                        if current_slot()!='1':
+                            raise RuntimeError('Could not verify slot 1.')
+                        keep_esim = True
+                        print('Slot 1 selected. Return with sudo ./esim slot0.')
+                return
+            if vendor:
+                import time
+                time.sleep(5)
+                if current_slot() != '1':
+                    raise RuntimeError('Slot 1 did not stay selected')
+                vendor_status()
+                if csim:
+                    print('Native profile count:',len(native_profiles()),flush=True)
+                    env['LPAC_APDU']='csim'
+                if manager:
+                    return manager_probe()
+            rows = run('list')
+            if isinstance(rows,list):
+                print('Profiles found:',len(rows),flush=True)
+            else:
+                sys.exit('Unexpected profile response.')
+        finally:
+            if old == '0' and not keep_esim:
+                print('Restoring slot 0.',flush=True)
+                map_and_verify('0')
+    except RuntimeError as exc:
+        sys.exit(str(exc))
+
+def revision_checks():
+    # Only report model-specific revisions, never the raw modem replies.
+    def report(source, raw):
+        matches = re.findall(r'RM520NGL[A-Z0-9]+(?:[_.-][A-Z0-9]+)*',raw.upper())
+        if matches:
+            print(source, max(matches,key=len))
+        else:
+            print(source, 'no model-specific revision returned')
+    try:
+        report('Quectel QGMR:',mbim('--quectel-set-command=at,AT+QGMR'))
+    except RuntimeError:
+        print('Quectel QGMR over MBIM unavailable')
+    def mm(*opts):
+        return subprocess.run(['/usr/bin/mmcli',*opts],capture_output=True,text=True,
+                              timeout=12,env={'LC_ALL':'C','PATH':'/usr/bin:/bin'}).stdout
+    try:
+        for index in re.findall(r'/Modem/(\d+)\b',mm('-L')):
+            info = mm('-m',index,'-K')
+            if 'wwan0mbim0' in info:
+                report('ModemManager:',mm('-m',index,'--firmware-status','-K')+'\n'+info)
+                break
+        else:
+            print('ModemManager did not list wwan0mbim0')
+    except (OSError,subprocess.TimeoutExpired):
+        print('ModemManager unavailable')
+    try:
+        report('QMI revision:',QmiBridge().query('--dms-get-revision',release=True))
+    except (RuntimeError,OSError):
+        print('QMI revision unavailable')
+
+def firmware():
+    revision_checks()
+    try:
+        caps = mbim('--query-device-caps')
+    except RuntimeError as exc:
+        print('MBIM version check failed:',exc)
+    else:
+        for label in ('Firmware info','Hardware info'):
+            match = re.search(r"(?im)^\s*"+label+r":\s*'([^'\n]+)'",caps)
+            print(label, match[1] if match else 'unavailable')
+    try:
+        result = subprocess.run(['/usr/bin/fwupdmgr','get-devices','--json','--show-all'],
+                                capture_output=True,text=True,timeout=25)
+        devices = json.loads(result.stdout)['Devices']
+        for dev in devices:
+            if not re.search(r'quectel|RM520|1EAC.*1007',str(dev.get('Name'))+' '+str(dev.get('Vendor'))+' '+str(dev.get('InstanceIds'))+' '+str(dev.get('Plugin')),re.I):
+                continue
+            print('fwupd modem:',dev.get('Name'),'version:',dev.get('Version'))
+            if not re.fullmatch('[0-9a-fA-F]{40}',dev.get('DeviceId','')):
+                break
+            result = subprocess.run(['/usr/bin/fwupdmgr','get-updates',dev['DeviceId'],'--json','--no-metadata-check'],
+                                    capture_output=True,text=True,timeout=30)
+            updates = json.loads(result.stdout)
+            versions = [r['Version'] for d in updates.get('Devices',[]) for r in d.get('Releases',[]) if 'Version' in r]
+            print('Cached update versions:',', '.join(versions) or 'none reported')
+            return
+        print('No identifiable Quectel modem in fwupd.')
+    except (OSError,ValueError,KeyError,TypeError,subprocess.TimeoutExpired):
+        print('Could not determine update availability from fwupd.')
+
+def main():
+    global env
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action',choices=['list','install','enable','diagnose','firmware','probe','exclusive-test','restore-modem','manager-test','restore-lpa','slot1','slot0'],nargs='?',default='list')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--exclusive',action='store_true',help='Temporarily use slot 1 and MBIM pass-through')
+    mode.add_argument('--csim',action='store_true',help='Use Quectel AT+CSIM over MBIM')
+    mode.add_argument('--quectel',action='store_true',help='Use Quectel AT commands over MBIM')
+    mode.add_argument('--qmi',action='store_true',help='Use QMI UIM over MBIM')
+    mode.add_argument('--mbim',action='store_true',help='Use mbimcli through a virtual modem port')
+    args = parser.parse_args()
+    if args.exclusive:
+        if args.action not in ('list','install','enable'):
+            parser.error('--exclusive requires list, install or enable')
+        return probe(exclusive=args.action)
+    if args.action == 'exclusive-test':
+        return probe(exclusive=True)
+    if args.action == 'restore-modem':
+        try:
+            return restore_modem()
+        except RuntimeError as exc:
+            sys.exit(str(exc))
+    if args.action == 'manager-test':
+        return probe(True,True)
+    if args.action == 'restore-lpa':
+        try:
+            return set_lpa('1')
+        except RuntimeError as exc:
+            sys.exit(str(exc))
+    if args.action == 'firmware':
+        return firmware()
+    if args.action == 'probe':
+        return probe(args.quectel or args.csim,csim=args.csim)
+    if args.action == 'diagnose':
+        return diagnose()
+    if args.action in ('slot1','slot0'):
+        return switch_slot(args.action[-1])
+    if args.quectel and args.action=='list':
+        try:
+            if current_slot()!='1':
+                sys.exit('Select slot 1 first.')
+            rows=native_profiles()
+            show_profiles(rows)
+            return
+        except RuntimeError as exc:
+            sys.exit(str(exc))
+    driver = 'mbim' if args.csim or args.mbim or args.qmi or args.quectel else 'at'
+    port = '/dev/wwan0'+driver+'0'
+    env = {'PATH':'/usr/bin:/bin','LPAC_APDU':'quectel' if args.quectel else 'qmi' if args.qmi else driver,'LPAC_APDU_'+driver.upper()+'_DEVICE':port}
+    if not os.path.exists(port):
+        sys.exit(f'{port} unavailable. Check that WWAN is enabled and the modem is visible.')
+    if not os.access(port,os.R_OK|os.W_OK):
+        sys.exit(f'No read/write permission for {port}. Check its device group with ls -l {port}.')
+    if args.csim:
+        env['LPAC_APDU']='csim'
+    return profile_action(args.action)
+
+def profile_action(action):
+    rows = profiles()
+    if action=='list':
+        return
+    if action=='install':
+        print('Use Wi-Fi. Local process viewers may see codes during download.')
+        code = secret('Carrier activation string (LPA:1$…): ')
+        if not re.fullmatch(r'LPA:1\$[A-Za-z0-9.-]+\$[!-~]*',code):
+            sys.exit('Expected the complete LPA:1$server$matching-ID string.')
+        confirm = secret('Carrier confirmation code (Enter if none): ')
+        if input('Download and install from '+code.split('$')[1]+'? Type INSTALL: ')!='INSTALL':
+            return
+        run('download','-a',code,*(['-c',confirm] if confirm else []))
+        print('Download command succeeded. Checking the profile list.')
+        updated = profiles()
+        if not ({r['iccid'] for r in updated} - {r['iccid'] for r in rows}):
+            sys.exit('No new profile verified. Check the list before reusing the carrier code.')
+        print('New profile verified. Use enable separately to switch profiles.')
+        return
+    else:
+        if not rows:
+            return
+        choice = input('Profile number: ')
+        if choice not in map(str,range(1,len(rows)+1)):
+            sys.exit('Invalid selection.')
+        row = rows[int(choice)-1]
+        if row.get('profileState')=='enabled':
+            print('Profile already enabled.')
+            return True
+        if input('Switch to …'+row['iccid'][-4:]+' and interrupt mobile data? Type ENABLE: ')!='ENABLE':
+            return
+        run('enable',row['iccid'])
+        print('Enable command accepted. The modem may reconnect.')
+    updated = profiles()
+    if not any(r['iccid']==row['iccid'] and r.get('profileState')=='enabled' for r in updated):
+        sys.exit('Enable not verified. Check the profile list before retrying.')
+    print('Enabled profile verified.')
+    return True
+
+if __name__=='__main__':
+    try:
+        main()
+    except (KeyboardInterrupt,EOFError,getpass.GetPassWarning):
+        sys.exit('Stopped. Check profile state before retrying.')
